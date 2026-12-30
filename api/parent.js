@@ -3,12 +3,16 @@
 /* global ExtensionAPI, ChromeUtils, Services */
 
 // Partie privilégiée : tourne dans le processus parent avec les droits du navigateur,
-// seul endroit où l'on peut activer/désactiver une autre extension (AddonManager).
+// seul endroit où l'on peut activer/désactiver une autre extension (AddonManager)
+// et voir les onglets de tous les espaces (browser.tabs ne voit que l'espace affiché).
 
 var { AddonManager } = ChromeUtils.importESModule(
   "resource://gre/modules/AddonManager.sys.mjs"
 );
-var { setTimeout } = ChromeUtils.importESModule(
+var { PrivateBrowsingUtils } = ChromeUtils.importESModule(
+  "resource://gre/modules/PrivateBrowsingUtils.sys.mjs"
+);
+var { clearInterval, setInterval, setTimeout } = ChromeUtils.importESModule(
   "resource://gre/modules/Timer.sys.mjs"
 );
 
@@ -16,6 +20,9 @@ var { setTimeout } = ChromeUtils.importESModule(
 const ACTIVE_SPACE_PREF = "zen.workspaces.active";
 // Au-delà, on lit les espaces sans attendre la fin de l'initialisation de Zen.
 const READY_TIMEOUT_MS = 10000;
+// Un onglet pas consulté depuis ce délai est déchargé.
+const UNLOAD_AFTER_MS = 30 * 60 * 1000;
+const UNLOAD_CHECK_MS = 5 * 60 * 1000;
 
 async function setEnabled(id, enabled) {
   const addon = await AddonManager.getAddonByID(id);
@@ -62,6 +69,72 @@ async function readSpaces() {
   return spaces ?? [];
 }
 
+function isInCall(browser) {
+  const { webrtcUI } = ChromeUtils.importESModule(
+    "resource:///modules/webrtcUI.sys.mjs"
+  );
+  return (
+    webrtcUI.browserHasStreams(browser) ||
+    browser.browsingContext?.currentWindowGlobal?.hasActivePeerConnections()
+  );
+}
+
+// onglet → dernière fois qu'on l'a vu utilisé en arrière-plan. Le délai repart de là :
+// une vidéo ou une musique qu'on vient d'arrêter ne perd pas aussitôt sa position.
+const lastBusy = new WeakMap();
+
+function isBusy(tab) {
+  return (
+    tab.soundPlaying || tab.pictureinpicture || isInCall(tab.linkedBrowser)
+  );
+}
+
+function canUnload(tab, limit) {
+  if (
+    tab.closing ||
+    // Vide si l'onglet est déjà déchargé, ou pas encore chargé depuis le démarrage.
+    !tab.linkedPanel ||
+    tab.selected ||
+    tab.undiscardable ||
+    tab.hasAttribute("zen-empty-tab") ||
+    // Affiché sans être sélectionné : vue scindée, aperçu Glance.
+    tab.linkedBrowser.zenModeActive
+  ) {
+    return false;
+  }
+  if (isBusy(tab)) {
+    lastBusy.set(tab, Date.now());
+    return false;
+  }
+  return Math.max(tab.lastAccessed, lastBusy.get(tab) ?? 0) < limit;
+}
+
+async function unloadIdleTabs() {
+  const limit = Date.now() - UNLOAD_AFTER_MS;
+  const unloads = [];
+  for (const win of Services.wm.getEnumerator("navigator:browser")) {
+    if (PrivateBrowsingUtils.isWindowPrivate(win)) {
+      continue;
+    }
+    const { gBrowser, gZenWorkspaces } = win;
+    // gBrowser.tabs se limite à l'espace affiché, allStoredTabs les contient tous.
+    for (const tab of gZenWorkspaces.allStoredTabs) {
+      if (canUnload(tab, limit)) {
+        unloads.push(
+          gBrowser.prepareDiscardBrowser(tab).then(() => {
+            // L'onglet a pu être rouvert ou fermé pendant l'attente.
+            if (canUnload(tab, limit)) {
+              // Sans forceDiscard, une page qui demande confirmation avant de se fermer reste chargée.
+              gBrowser.discardBrowser(tab, { renderDiscarded: true });
+            }
+          })
+        );
+      }
+    }
+  }
+  await Promise.all(unloads);
+}
+
 this.zenSpaceAddons = class extends ExtensionAPI {
   // id d'extension → uuids des espaces où elle est active
   rules = {};
@@ -71,8 +144,11 @@ this.zenSpaceAddons = class extends ExtensionAPI {
   queue = Promise.resolve();
   // dernière erreur en appliquant les règles, affichée par checkHealth()
   lastError = null;
+  // dernière erreur en déchargeant les onglets, affichée par checkHealth()
+  unloadError = null;
 
   onShutdown(isAppShutdown) {
+    clearInterval(this.unloadTimer);
     if (this.observer) {
       Services.prefs.removeObserver(ACTIVE_SPACE_PREF, this.observer);
     }
@@ -131,6 +207,18 @@ this.zenSpaceAddons = class extends ExtensionAPI {
           await api.apply(released);
         },
 
+        async startUnloading() {
+          api.unloadTimer ??= setInterval(async () => {
+            try {
+              await unloadIdleTabs();
+              api.unloadError = null;
+            } catch (e) {
+              api.unloadError = e;
+              console.error("[zen-space-addons]", e);
+            }
+          }, UNLOAD_CHECK_MS);
+        },
+
         // Vérifie les détails internes de Zen dont dépend l'extension (voir le README).
         async checkHealth() {
           const problems = [];
@@ -144,7 +232,13 @@ this.zenSpaceAddons = class extends ExtensionAPI {
           }
 
           // Sans fenêtre ouverte, on ne peut pas savoir si les espaces sont lisibles.
-          if (Services.wm.getMostRecentWindow("navigator:browser")) {
+          const win = Services.wm.getMostRecentWindow("navigator:browser");
+          if (win) {
+            if (!Array.isArray(win.gZenWorkspaces?.allStoredTabs)) {
+              problems.push(
+                "gZenWorkspaces.allStoredTabs ne renvoie plus les onglets de tous les espaces : les onglets inactifs ne sont plus déchargés."
+              );
+            }
             let spaces = [];
             try {
               spaces = await readSpaces();
@@ -173,6 +267,11 @@ this.zenSpaceAddons = class extends ExtensionAPI {
           if (api.lastError) {
             problems.push(
               `Erreur en appliquant les règles : ${api.lastError.message ?? api.lastError}`
+            );
+          }
+          if (api.unloadError) {
+            problems.push(
+              `Erreur en déchargeant les onglets inactifs : ${api.unloadError.message ?? api.unloadError}`
             );
           }
           return problems;

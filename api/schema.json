@@ -15,6 +15,12 @@
         "parameters": []
       },
       {
+        "name": "startUnloading",
+        "type": "function",
+        "async": true,
+        "parameters": []
+      },
+      {
         "name": "checkHealth",
         "type": "function",
         "async": true,

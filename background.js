@@ -15,6 +15,10 @@ async function showHealth() {
   });
 }
 
+async function startUnloading() {
+  await browser.zenSpaceAddons.startUnloading();
+}
+
 function update() {
   sendRules()
     .catch(console.error)
@@ -31,3 +35,4 @@ browser.storage.onChanged.addListener((changes, area) => {
 });
 
 update();
+startUnloading().catch(console.error);
